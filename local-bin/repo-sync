@@ -7,7 +7,7 @@
 # ~/.config/repo-sync/retention-days or REPO_SYNC_RETENTION_DAYS.
 # Prints a machine-readable report; exit 0 even when repos need attention.
 set -uo pipefail
-ROOTS=(${REPO_SYNC_ROOTS:-$HOME/src /workspace $HOME/.hermes})
+ROOTS=(${REPO_SYNC_ROOTS:-$HOME/src /workspace $HOME/.hermes $HOME/peer-link})
 BACKUP_ROOT="${REPO_SYNC_BACKUP_DIR:-$HOME/repo-sync-backups}"
 BK="$BACKUP_ROOT/$(date +%Y-%m-%d_%H%M)"
 RETENTION_FILE="${REPO_SYNC_RETENTION_FILE:-$HOME/.config/repo-sync/retention-days}"
