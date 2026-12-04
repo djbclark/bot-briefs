@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from briefs.actions import ack, inbox, list_actions, list_actions_for_item, mark
+from briefs.actions import ack, create_action, inbox, list_actions, list_actions_for_item, mark
 from briefs.config import (
     BRIEFS_PUBLIC_URL,
     BRIEFS_DB,
@@ -19,7 +19,7 @@ from briefs.config import (
 from briefs.db import connect, init_schema
 from briefs.importer import run_import
 from briefs.parse import clean_title, compute_item_key, extract_flags, filter_safe_links, parse_brief, ensure_email_link_pair
-from briefs.store import items_open, search, upsert_report
+from briefs.store import count_resolved_omitted, items_open, search, upsert_report
 
 
 def _parse_links_cell(raw_links: Any) -> list[dict[str, str]]:
@@ -312,6 +312,7 @@ def cmd_publish(args: argparse.Namespace) -> None:
         source="cli",
         source_ref="brief-publish",
         items=parsed_items,
+        resolve_omitted=bool(getattr(args, "resolve_omitted", False)),
     )
 
     base = BRIEFS_PUBLIC_URL.rstrip("/")
@@ -321,7 +322,91 @@ def cmd_publish(args: argparse.Namespace) -> None:
         "items": n_items,
         "url": f"{base}/r/{report_id}",
     }
+    if getattr(args, "resolve_omitted", False):
+        result["resolved_omitted"] = count_resolved_omitted(conn, bot.id, rep_date)
     print(json.dumps(result))
+
+
+def cmd_dismiss(args: argparse.Namespace) -> None:
+    """Dismiss open items by item_key, using the same create_action path as the dashboard UI."""
+    bot = find_bot(args.bot)
+    if not bot:
+        sys.stderr.write(f"Error: Unknown bot '{args.bot}'\n")
+        sys.exit(1)
+
+    keys: list[str] = []
+    for k in args.keys or []:
+        k = str(k).strip()
+        if k:
+            keys.append(k)
+    keys_file = getattr(args, "keys_file", None)
+    if keys_file:
+        with open(keys_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                keys.append(line)
+
+    # Preserve order, drop exact duplicates
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for k in keys:
+        if k not in seen:
+            seen.add(k)
+            uniq.append(k)
+    keys = uniq
+    if not keys:
+        sys.stderr.write("Error: no item keys given\n")
+        sys.exit(1)
+
+    note = (args.note or "").strip()
+    author = (args.author or "radar").strip() or "radar"
+    payload = {"reason": note} if note else {}
+
+    conn = connect(args.db)
+    init_schema(conn)
+
+    results: list[dict[str, Any]] = []
+    dismissed = 0
+    skipped = 0
+    for key in keys:
+        row = conn.execute(
+            "SELECT id, title, status FROM items WHERE bot_id = ? AND item_key = ?",
+            (bot.id, key),
+        ).fetchone()
+        if not row:
+            results.append({"key": key, "result": "missing", "error": "item not found"})
+            skipped += 1
+            continue
+        if row["status"] != "open":
+            results.append({
+                "key": key,
+                "result": "skipped",
+                "status": row["status"],
+                "item_id": row["id"],
+                "title": row["title"],
+                "error": f"already {row['status']}",
+            })
+            skipped += 1
+            continue
+        action = create_action(conn, row["id"], "dismiss", payload, author)
+        ack(conn, action["id"], "applied", note=note or None)
+        results.append({
+            "key": key,
+            "result": "dismissed",
+            "item_id": row["id"],
+            "action_id": action["id"],
+            "title": row["title"],
+        })
+        dismissed += 1
+
+    print(json.dumps({
+        "bot": bot.slug,
+        "dismissed": dismissed,
+        "skipped": skipped,
+        "results": results,
+    }))
 
 
 def cmd_items(args: argparse.Namespace) -> None:
@@ -536,7 +621,25 @@ def main() -> None:
     group = p_pub.add_mutually_exclusive_group()
     group.add_argument("--items-json", help="Path to JSON file with structured item rows")
     group.add_argument("--from-sheet-rows", help="Path to JSON file with raw sheet rows")
+    p_pub.add_argument(
+        "--resolve-omitted",
+        action="store_true",
+        default=False,
+        help="Opt-in: mark this bot's open unsnoozed items omitted from the latest report as resolved. Default off.",
+    )
     p_pub.set_defaults(func=cmd_publish)
+
+    # dismiss
+    p_dis = subparsers.add_parser(
+        "dismiss",
+        help="Dismiss open items by item_key (same effect as the dashboard Dismiss button)",
+    )
+    p_dis.add_argument("--bot", required=True, help="Bot slug, name, UUID, or CLI name")
+    p_dis.add_argument("keys", nargs="*", help="Item key(s) to dismiss")
+    p_dis.add_argument("--keys-file", help="File of item keys, one per line (# comments ok)")
+    p_dis.add_argument("--note", help="Reason recorded on the action (and as payload.reason)")
+    p_dis.add_argument("--author", default="radar", help="Action author (default radar)")
+    p_dis.set_defaults(func=cmd_dismiss)
 
     # items
     p_items = subparsers.add_parser("items", help="List items")

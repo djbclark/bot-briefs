@@ -245,6 +245,11 @@ def run(argv: list[str] | None = None) -> int:
         check_argv += ["--usage-json", args.usage_json]
         if "--no-live" not in check_argv:
             check_argv.append("--no-live")
+    # Persist used/expired detections and last_seen availableCount / weekly
+    # reset times on real daily runs (and when --write-state is passed).
+    # Fake-clock tests pass --now and must not mutate the live credits.json.
+    if args.write_state or not now_arg:
+        check_argv.append("--write-state")
     buf_out = io_capture = None
     import io
     from contextlib import redirect_stdout

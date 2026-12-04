@@ -8,7 +8,10 @@
 #     BOX_BACKUP_PASSPHRASE_FILE) rather than an env var every agent can read.
 #  * SECRET archive : box-secrets-YYYYMMDD-HHMM.tar.{zst|gz}.gpg  (AES256, symmetric)
 #                     only when $BOX_BACKUP_PASSPHRASE is set & non-empty.
-#  * keeps the 3 newest local archives of each kind (plus their .part-* split pieces)
+#  * keeps the newest local archive of each kind (BOX_BACKUP_KEEP, default 1; was 3 until 2026-11-30)
+#  * 2026-11-30: archives are STREAMED (tar | compress [| gpg] > file); no plain.tar/secret.tar staging.
+#    SQLite snapshots + MANIFEST are staged under $STAGE/<kind>/__snap__/home/... and mapped back to
+#    home/... with --transform, so the archive layout and restore commands are unchanged.
 #  * prints a JSON summary on stdout (all logs go to stderr)
 #
 # Restore:  plain   ->  tar -xpf box-backup-*.tar.gz -C /          (or: zstd -dc ... | tar -xpf - -C /)
@@ -20,7 +23,7 @@ umask 077
 
 OUT=${BOX_BACKUP_OUT:-/workspace/backups}
 TS=$(date +%Y%m%d-%H%M)
-KEEP=3
+KEEP=${BOX_BACKUP_KEEP:-1}   # 2026-11-30: was 3; older nights live on Drive (14 kept)
 H=/home/box
 log() { printf '[box-backup %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
@@ -32,8 +35,14 @@ flock -n 9 || { log "another backup is running"; exit 1; }
 if command -v zstd >/dev/null 2>&1; then EXT=tar.zst; COMP=(zstd -q -T0 -10 -c)
 elif command -v pigz >/dev/null 2>&1; then EXT=tar.gz; COMP=(pigz -6 -c)
 else EXT=tar.gz; COMP=(gzip -6 -c); fi
-# Dedicated passphrase file (chmod 600, owned by the backup job's user) preferred over a shared env var.
+# Dedicated passphrase file (chmod 600, dir 0700) preferred over a shared env var.
+# Default path is ~/.config/box-backup/passphrase; BOX_BACKUP_PASSPHRASE_FILE overrides.
+# If the file is missing/unreadable, fall back to $BOX_BACKUP_PASSPHRASE (env secret stays in place).
+if [[ -z ${BOX_BACKUP_PASSPHRASE_FILE:-} && -r $H/.config/box-backup/passphrase ]]; then
+  BOX_BACKUP_PASSPHRASE_FILE=$H/.config/box-backup/passphrase
+fi
 if [[ -n ${BOX_BACKUP_PASSPHRASE_FILE:-} && -r $BOX_BACKUP_PASSPHRASE_FILE ]]; then
+  # Command substitution strips a trailing newline; the file is stored without one.
   BOX_BACKUP_PASSPHRASE=$(<"$BOX_BACKUP_PASSPHRASE_FILE")
 fi
 
@@ -46,7 +55,7 @@ run_tar() { local rc=0; tar "$@" || rc=$?; if (( rc > 1 )); then log "tar failed
 
 # SQLite-consistent snapshot of every *.db / *.sqlite under $1 into $STAGE/$2/<abs path>
 snapshot_dbs() {
-  local root=$1 dest=$STAGE/$2
+  local root=$1 dest=$STAGE/$2/__snap__
   [[ -d $root ]] || return 0
   python3 - "$root" "$dest" <<'PY'
 import os, sys, sqlite3, shutil
@@ -69,7 +78,7 @@ PY
 
 # ================================ PLAIN ARCHIVE ===============================================
 PLAIN="$OUT/box-backup-$TS.$EXT"
-MAN_DIR="$STAGE/plain$H/.box-backup-manifest"; mkdir -p "$MAN_DIR"
+MAN_DIR="$STAGE/plain/__snap__$H/.box-backup-manifest"; mkdir -p "$MAN_DIR"
 MAN="$MAN_DIR/MANIFEST.md"
 
 # Files in /workspace that look like they contain real credentials are excluded from the plain archive.
@@ -151,8 +160,9 @@ for f in tg-send beeper-server-keepalive.sh claude tg; do [[ -e $H/.local/bin/$f
 EX=()
 for p in "${PLAIN_ITEMS[@]}"; do [[ -e /$p || -L /$p ]] && EX+=("$p"); done
 
-log "building plain archive"
-run_tar -cf "$STAGE/plain.tar" -C / --warning=no-file-changed --warning=no-file-removed --exclude-from="$STAGE/ws-secret-excludes" \
+log "building plain archive (streaming)"
+# one tar stream: live files from /, then the staged snapshots (mapped __snap__/home -> home)
+plain_tar() { run_tar -cf - -C / --warning=no-file-changed --warning=no-file-removed --exclude-from="$STAGE/ws-secret-excludes" \
   --anchored --exclude=workspace/backups --exclude=workspace/trail-519 --exclude=workspace/libkrun --exclude=workspace/openafs-17048 --exclude=workspace/skillopt-venv \
   --exclude='home/box/sand-data/box-secrets.json' --exclude='home/box/sand-data/host-secrets.json' \
   --exclude='home/box/sand-data/gateway.json' --exclude='home/box/sand-data/teach-queue-key.json' \
@@ -163,17 +173,17 @@ run_tar -cf "$STAGE/plain.tar" -C / --warning=no-file-changed --warning=no-file-
   --exclude='home/box/sand-data/*.lock' \
   --no-anchored --exclude=node_modules --exclude=.venv --exclude=venv --exclude=__pycache__ --exclude=.cache \
   --exclude=.pytest_cache --exclude=.mypy_cache --exclude=.ruff_cache --exclude='*.sock' \
-  "${EX[@]}"
-run_tar -rf "$STAGE/plain.tar" -C "$STAGE/plain" home
+  --transform='s,^__snap__/,,' "${EX[@]}" -C "$STAGE/plain" __snap__/home || touch "$STAGE/tar.failed"; }
 if [[ ${BOX_BACKUP_ENCRYPT_PLAIN:-0} == 1 && -n ${BOX_BACKUP_PASSPHRASE:-} ]]; then
   PLAIN="$PLAIN.gpg"; rm -rf "$STAGE/gnupg-p"; mkdir -m 700 "$STAGE/gnupg-p"
   printf '%s' "$BOX_BACKUP_PASSPHRASE" | GNUPGHOME="$STAGE/gnupg-p" gpg --batch --yes --quiet --symmetric \
       --cipher-algo AES256 --compress-algo none --pinentry-mode loopback --passphrase-fd 0 \
-      --output "$PLAIN.partial" <("${COMP[@]}" "$STAGE/plain.tar")
+      --output "$PLAIN.partial" <(plain_tar | "${COMP[@]}" || touch "$STAGE/comp.failed")
 else
-  "${COMP[@]}" "$STAGE/plain.tar" > "$PLAIN.partial"
+  plain_tar | "${COMP[@]}" > "$PLAIN.partial"
 fi
-mv -f "$PLAIN.partial" "$PLAIN"; rm -f "$STAGE/plain.tar"
+[[ ! -e $STAGE/tar.failed && ! -e $STAGE/comp.failed ]] || { log "plain archive stream failed"; exit 1; }
+mv -f "$PLAIN.partial" "$PLAIN"; rm -rf "$STAGE/plain"
 log "plain archive: $PLAIN ($(du -h "$PLAIN" | cut -f1))"
 
 # ================================ SECRET ARCHIVE ==============================================
@@ -188,24 +198,24 @@ if [[ -n ${BOX_BACKUP_PASSPHRASE:-} ]]; then
            home/box/sand-data/gateway.json home/box/sand-data/teach-queue-key.json home/box/sand-data/source-map.json; do
     [[ -e /$p ]] && S_ITEMS+=("$p")
   done
-  log "building secret archive"
-  run_tar -cf "$STAGE/secret.tar" -C / --warning=no-file-changed --warning=no-file-removed \
+  SNAP_ARGS=(); [[ -d $STAGE/secret/__snap__/home ]] && SNAP_ARGS=(-C "$STAGE/secret" __snap__/home)
+  log "building secret archive (streaming)"
+  secret_tar() { run_tar -cf - -C / --warning=no-file-changed --warning=no-file-removed \
     --anchored --exclude=home/box/.beeper/apps --exclude=home/box/.beeper/logs --exclude=home/box/.beeper/run \
     --exclude='home/box/.beeper/profiles/*/*/logs' --exclude='home/box/.beeper/profiles/*/*/sdk-tmp' \
     --exclude='home/box/.beeper/profiles/*.db' --exclude='home/box/.beeper/profiles/*.db-wal' \
     --exclude='home/box/.beeper/profiles/*.db-shm' \
     --exclude='home/box/.config/google-chrome/Crash Reports' --exclude='home/box/.local/share/tailscale/dns-cache' \
     --no-anchored --exclude='*.sock' --exclude='tailscaled.log*.txt' \
-    "${S_ITEMS[@]}"
-  [[ -d $STAGE/secret$H ]] && run_tar -rf "$STAGE/secret.tar" -C "$STAGE/secret" home
+    --transform='s,^__snap__/,,' "${S_ITEMS[@]}" "${SNAP_ARGS[@]}" || touch "$STAGE/tar.failed"; }
   # passphrase goes to gpg on fd 0 (printf is a builtin: never on a command line / in ps); data via process substitution
   rm -rf "$STAGE/gnupg"; mkdir -m 700 "$STAGE/gnupg"
   printf '%s' "$BOX_BACKUP_PASSPHRASE" | GNUPGHOME="$STAGE/gnupg" gpg --batch --yes --quiet --symmetric \
       --cipher-algo AES256 --compress-algo none --pinentry-mode loopback --passphrase-fd 0 \
-      --output "$SECRET.partial" <("${COMP[@]}" "$STAGE/secret.tar" || touch "$STAGE/comp.failed")
-  [[ ! -e $STAGE/comp.failed ]] || { log "compression of secret archive failed"; exit 1; }
+      --output "$SECRET.partial" <(secret_tar | "${COMP[@]}" || touch "$STAGE/comp.failed")
+  [[ ! -e $STAGE/comp.failed && ! -e $STAGE/tar.failed ]] || { log "secret archive stream failed"; exit 1; }
   mv -f "$SECRET.partial" "$SECRET"
-  rm -f "$STAGE/secret.tar"; rm -rf "$STAGE/secret"
+  rm -rf "$STAGE/secret"
   log "secret archive: $SECRET ($(du -h "$SECRET" | cut -f1))"
 else
   log "secret archive skipped: $SKIP_REASON"

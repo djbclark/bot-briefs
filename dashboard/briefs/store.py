@@ -45,11 +45,18 @@ def upsert_report(
     source: str = "cli",
     source_ref: Optional[str] = None,
     items: Optional[list[dict[str, Any]]] = None,
+    resolve_omitted: bool = False,
 ) -> tuple[int, str, int]:
     """
     Upsert a report and its items into the database.
     Used by both the importer and CLI publish.
     Returns: (report_id, 'created' | 'updated' | 'unchanged', n_items)
+
+    resolve_omitted is opt-in and default False so other bots are unchanged. When True,
+    open unsnoozed items omitted from this bot's latest report date are set to
+    status='resolved' (they reopen if a later report mentions them without a resolved
+    flag). No items are resolved if this publish is not for the latest report date,
+    or if the latest date's reports contain no items.
     """
     # Resolve bot
     bot_obj = bot if isinstance(bot, Bot) else find_bot(bot)
@@ -298,6 +305,9 @@ def upsert_report(
     # Stale marking for open items of this bot
     _update_stale_for_bot(conn, bot_id)
 
+    if resolve_omitted:
+        _resolve_omitted_for_bot(conn, bot_id, date)
+
     conn.commit()
     return report_id, report_status, len(items)
 
@@ -347,6 +357,74 @@ def _update_stale_for_bot(conn: sqlite3.Connection, bot_id: str) -> None:
         elif not is_in_latest and not currently_stale:
             meta["stale"] = True
             conn.execute("UPDATE items SET meta_json = ? WHERE id = ?", (json.dumps(meta), row["id"]))
+
+
+def _resolve_omitted_for_bot(conn: sqlite3.Connection, bot_id: str, report_date: str) -> int:
+    """Set status='resolved' on open, unsnoozed items omitted from the bot's latest report date.
+
+    No-op unless report_date is the bot's latest report date, and no-op if that date's
+    reports contain no items (avoids wiping the board on an empty publish).
+    Returns the number of items resolved.
+    """
+    latest_row = conn.execute(
+        "SELECT MAX(report_date) AS max_date FROM reports WHERE bot_id = ?",
+        (bot_id,),
+    ).fetchone()
+    if not latest_row or not latest_row["max_date"] or latest_row["max_date"] != report_date:
+        return 0
+
+    rows = conn.execute(
+        """
+        SELECT DISTINCT ri.item_id
+        FROM report_items ri
+        JOIN reports r ON r.id = ri.report_id
+        WHERE r.bot_id = ? AND r.report_date = ?
+        """,
+        (bot_id, report_date),
+    ).fetchall()
+    latest_item_ids = {r["item_id"] for r in rows}
+    if not latest_item_ids:
+        return 0
+
+    today = today_et()
+    open_items = conn.execute(
+        "SELECT id, meta_json, snooze_until FROM items WHERE bot_id = ? AND status = 'open'",
+        (bot_id,),
+    ).fetchall()
+    n = 0
+    for row in open_items:
+        if row["id"] in latest_item_ids:
+            continue
+        if row["snooze_until"] and str(row["snooze_until"]) > today:
+            continue
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except Exception:
+            meta = {}
+        meta.pop("stale", None)
+        meta["resolved_by"] = "resolve_omitted"
+        meta["resolved_omitted_at"] = report_date
+        conn.execute(
+            "UPDATE items SET status = 'resolved', meta_json = ? WHERE id = ?",
+            (json.dumps(meta), row["id"]),
+        )
+        n += 1
+    return n
+
+
+def count_resolved_omitted(conn: sqlite3.Connection, bot_id: str, report_date: str) -> int:
+    """Count items this bot resolved via --resolve-omitted on report_date."""
+    row = conn.execute(
+        """
+        SELECT COUNT(*) AS n FROM items
+        WHERE bot_id = ?
+          AND status = 'resolved'
+          AND json_extract(meta_json, '$.resolved_by') = 'resolve_omitted'
+          AND json_extract(meta_json, '$.resolved_omitted_at') = ?
+        """,
+        (bot_id, report_date),
+    ).fetchone()
+    return int(row["n"] if row and row["n"] is not None else 0)
 
 
 def distinct_areas(conn: sqlite3.Connection) -> list[str]:

@@ -121,13 +121,18 @@ def credit_expiry(credit: dict[str, Any]) -> datetime | None:
 
 
 def effective_status(credit: dict[str, Any], now: datetime) -> str:
+    """Return the recorded status. Expiry is not inferred from the clock alone.
+
+    A credit whose expiry has passed stays "unused" until reconcile_credits
+    can tell a live availableCount drop without a weekly-window reset
+    (expired) from a redemption (used).
+    """
     status = str(credit.get("status") or "unused").lower()
     if status == "used":
         return "used"
-    exp = credit_expiry(credit)
-    if exp is not None and now >= exp.astimezone(ET):
+    if status == "expired":
         return "expired"
-    return status if status in {"unused", "expired"} else "unused"
+    return "unused"
 
 
 def apply_expired(state: dict[str, Any], now: datetime) -> bool:
@@ -142,11 +147,15 @@ def apply_expired(state: dict[str, Any], now: datetime) -> bool:
 
 
 def maybe_mark_used_from_count(state: dict[str, Any], available: int | None, now: datetime) -> bool:
-    """If live availableCount is below unused-and-unexpired credits, mark the soonest as used."""
+    """If live availableCount is below unused-and-unexpired credits, mark the soonest as used.
+
+    Past-due credits are not counted here. A first run cannot tell a redemption
+    from an unused expiry; reconcile_credits leaves those unconfirmed unless a
+    last_seen delta is available.
+    """
     if available is None or available < 0:
         return False
-    unused = [c for c in state["credits"] if effective_status(c, now) == "unused"]
-    unused.sort(key=lambda c: credit_expiry(c) or datetime.max.replace(tzinfo=timezone.utc))
+    unused = _unexpired_unused(state, now)
     if len(unused) <= available:
         return False
     changed = False
@@ -155,6 +164,139 @@ def maybe_mark_used_from_count(state: dict[str, Any], available: int | None, now
         credit["used_detected_at"] = iso(now)
         credit["used_source"] = "availableCount"
         changed = True
+    return changed
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_credits(state: dict[str, Any]) -> list[dict[str, Any]]:
+    open_ = [c for c in state["credits"] if str(c.get("status") or "unused").lower() not in {"used"}]
+    open_.sort(key=lambda c: credit_expiry(c) or datetime.max.replace(tzinfo=timezone.utc))
+    return open_
+
+
+def _past_due(credit: dict[str, Any], now: datetime) -> bool:
+    exp = credit_expiry(credit)
+    return exp is not None and now >= exp.astimezone(ET)
+
+
+def _unexpired_unused(state: dict[str, Any], now: datetime) -> list[dict[str, Any]]:
+    out = [
+        c
+        for c in state["credits"]
+        if effective_status(c, now) == "unused" and not _past_due(c, now)
+    ]
+    out.sort(key=lambda c: credit_expiry(c) or datetime.max.replace(tzinfo=timezone.utc))
+    return out
+
+
+def _mark_used(credit: dict[str, Any], now: datetime, source: str) -> None:
+    credit["status"] = "used"
+    credit["used_detected_at"] = iso(now)
+    credit["used_source"] = source
+
+
+def _mark_expired(credit: dict[str, Any], now: datetime) -> None:
+    credit["status"] = "expired"
+    credit["expired_detected_at"] = iso(now)
+
+
+def _window_jumped(prev_resets: datetime | None, resets: datetime | None) -> bool:
+    if prev_resets is None or resets is None:
+        return False
+    return resets > prev_resets + timedelta(hours=1)
+
+
+def record_last_seen(state: dict[str, Any], usage: dict[str, Any] | None, now: datetime) -> None:
+    """Persist live counters so the next run can attribute drops and window jumps."""
+    state["last_seen_at"] = iso(now)
+    if not usage:
+        return
+    avail = _int_or_none(usage.get("available_count"))
+    if avail is not None:
+        state["last_seen_available_count"] = avail
+    win = weekly_window(usage)
+    resets = parse_dt(win.get("resets_at")) if win else None
+    if resets is not None:
+        state["last_seen_weekly_resets_at"] = iso(resets)
+    last = dict(state.get("last_usage") or {})
+    last.update(
+        {
+            "provider": usage.get("provider") or last.get("provider") or "openai/codex",
+            "used_percent": usage.get("used_percent"),
+            "remaining_percent": usage.get("remaining_percent"),
+            "available_count": usage.get("available_count"),
+            "windows": usage.get("windows") or last.get("windows") or [],
+            "source": usage.get("source") or last.get("source"),
+            "recorded_at": iso(now),
+        }
+    )
+    state["last_usage"] = last
+
+
+def reconcile_credits(state: dict[str, Any], usage: dict[str, Any] | None, now: datetime) -> bool:
+    """Mark credits used or expired from live availableCount and weekly-window jumps.
+
+    The state file is a hand-entered list of expiries plus a live *count*. A
+    drop in availableCount that coincides with the weekly window starting a
+    new 7-day period is a redemption and is marked used. A drop with no
+    window jump is left unconfirmed: ChatGPT's availableCount can fall without
+    an unused expiry (count semantics, an in-use credit, or a credit missing
+    from the file), so we do not auto-label that drop "expired unused".
+
+    When this run has no prior last_seen_* counters, a past-due credit is not
+    auto-marked expired. Clock-only expiry (no live availableCount) keeps the
+    old behavior.
+    """
+    changed = False
+    avail = _int_or_none((usage or {}).get("available_count")) if usage else None
+    win = weekly_window(usage)
+    resets = parse_dt(win.get("resets_at")) if win else None
+    prev_avail = _int_or_none(state.get("last_seen_available_count"))
+    prev_resets = parse_dt(state.get("last_seen_weekly_resets_at"))
+    redeemed = _window_jumped(prev_resets, resets)
+
+    def open_now() -> list[dict[str, Any]]:
+        return _open_credits(state)
+
+    if prev_avail is not None and avail is not None and avail < prev_avail:
+        remaining_drop = prev_avail - avail
+        uses = 1 if redeemed and remaining_drop >= 1 else 0
+        candidates = open_now()
+        for _ in range(uses):
+            if remaining_drop <= 0 or not candidates:
+                break
+            credit = next((c for c in candidates if str(c.get("status") or "unused").lower() != "used"), None)
+            if credit is None:
+                break
+            _mark_used(credit, now, "weekly_window_reset")
+            remaining_drop -= 1
+            changed = True
+            candidates = open_now()
+        # Leftover or no-jump drops stay unconfirmed. Do not mark them expired
+        # or used: availableCount can fall without an unused expiry.
+
+    # Classic: live count below unexpired unused on file (independent of last_seen).
+    if maybe_mark_used_from_count(state, avail, now):
+        changed = True
+
+    # Clock expiry only when we can reconcile it with the live count, or when
+    # there is no live count at all.
+    past_due_open = [c for c in open_now() if _past_due(c, now) and str(c.get("status") or "").lower() != "expired"]
+    if avail is None:
+        for credit in past_due_open:
+            _mark_expired(credit, now)
+            changed = True
+    # else: leave past-due credits unused unless a delta above already marked them.
+
+    record_last_seen(state, usage, now)
     return changed
 
 
@@ -182,6 +324,18 @@ def _num(value: Any) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _is_prepaid_window(win: dict[str, Any]) -> bool:
+    """True for the Codex prepaid OpenAI API balance, which is not a rate-limit window."""
+    label = str(win.get("label") or win.get("window_id") or "").lower()
+    desc = str(win.get("reset_description") or win.get("resetDescription") or "").lower()
+    wid = str(win.get("window_id") or "").lower()
+    if "prepaid" in desc or "no reset" in desc:
+        return True
+    if "api credits" in label or "api-credits" in wid or "openai api" in label:
+        return True
+    return False
 
 
 def _is_codex_account(account: dict[str, Any]) -> bool:
@@ -295,7 +449,7 @@ def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
         remaining = None
         if windows:
             constraining = max(
-                (w for w in windows if w.get("used_percent") is not None),
+                (w for w in windows if w.get("used_percent") is not None and not _is_prepaid_window(w)),
                 key=lambda w: w["used_percent"],
                 default=None,
             )
@@ -325,13 +479,13 @@ def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
         binding = account.get("binding_window")
         if binding:
             for win in windows:
-                if win.get("label") == binding and win.get("used_percent") is not None:
+                if win.get("label") == binding and win.get("used_percent") is not None and not _is_prepaid_window(win):
                     used = win["used_percent"]
                     remaining = win.get("remaining_percent")
                     break
         if used is None:
             constraining = max(
-                (w for w in windows if w.get("used_percent") is not None),
+                (w for w in windows if w.get("used_percent") is not None and not _is_prepaid_window(w)),
                 key=lambda w: w["used_percent"],
                 default=None,
             )
@@ -534,17 +688,20 @@ def build_items(
     credits = list(state["credits"])
     unused = []
     expired_today = []
+    unconfirmed_today = []
     for credit in credits:
         status = effective_status(credit, now)
         exp = credit_expiry(credit)
-        if status == "unused" and exp is not None:
+        if status == "unused" and exp is not None and not _past_due(credit, now):
             unused.append(credit)
         elif status == "expired" and exp is not None:
-            # mention a credit that expired in the last 24h and was not used
             if 0 <= (now - exp.astimezone(ET)).total_seconds() <= 24 * 3600:
-                if str(credit.get("status")).lower() != "used":
-                    expired_today.append(credit)
+                expired_today.append(credit)
+        elif status == "unused" and exp is not None and _past_due(credit, now):
+            if 0 <= (now - exp.astimezone(ET)).total_seconds() <= 24 * 3600:
+                unconfirmed_today.append(credit)
     unused.sort(key=lambda c: credit_expiry(c) or datetime.max.replace(tzinfo=timezone.utc))
+    avail = _int_or_none((usage or {}).get("available_count")) if usage else None
 
     used_pct = usage.get("used_percent") if usage else None
     remaining_pct = usage.get("remaining_percent") if usage else None
@@ -640,6 +797,22 @@ def build_items(
             )
             add("use", cid, title, body, "warn", {"expires_at": iso(exp) if exp else None})
 
+    # Live count higher than unused credits on file: the hand-entered list is short.
+    if avail is not None and avail > len(unused):
+        add(
+            "count-mismatch",
+            "available",
+            f"ChatGPT shows {avail} Codex reset credits; only {len(unused)} unused are on file",
+            (
+                f"Live availableCount is {avail} but the state file has {len(unused)} unused, unexpired"
+                " credit(s). The hand-entered list is incomplete, so redemptions can be missed"
+                " (a drop that never falls below the on-file count is invisible)."
+                " Add the missing credit(s) from https://chatgpt.com/codex/settings/usage."
+            ),
+            "warn",
+            {"available_count": avail, "unused_on_file": len(unused)},
+        )
+
     for credit in expired_today:
         exp = credit_expiry(credit)
         cid = credit_id(credit) or iso(exp)
@@ -647,8 +820,26 @@ def build_items(
             "expired",
             cid,
             f"A Codex usage-limit reset credit expired unused {fmt_et(exp)}",
-            f"A Codex usage-limit reset credit expired unused {fmt_et(exp)}. Mark it used in the state file if it was actually redeemed.",
+            f"A Codex usage-limit reset credit expired unused {fmt_et(exp)}.",
             "info",
+            {"expires_at": iso(exp)},
+        )
+
+    for credit in unconfirmed_today:
+        exp = credit_expiry(credit)
+        cid = credit_id(credit) or iso(exp)
+        live = f" Live availableCount is {avail}." if avail is not None else ""
+        add(
+            "gone-unconfirmed",
+            cid,
+            f"A Codex reset credit passed its recorded expiry {fmt_et(exp)}; used or expired is unconfirmed",
+            (
+                f"A Codex reset credit on file passed its recorded expiry {fmt_et(exp)}, but this run"
+                " did not see a live availableCount drop with no weekly-window reset, so it is not"
+                f" marked expired unused.{live}"
+                " If it was redeemed, mark it used in the state file; if the date is wrong, fix the date."
+            ),
+            "warn",
             {"expires_at": iso(exp)},
         )
 
@@ -707,15 +898,13 @@ def run(argv: list[str] | None = None) -> int:
     usage_path = Path(args.usage_json) if args.usage_json else None
     usage = discover_usage(usage_path, live=not args.no_live, state=state)
 
-    changed = apply_expired(state, now)
-    avail = usage.get("available_count") if usage else None
-    if maybe_mark_used_from_count(state, avail, now):
-        changed = True
-    if args.write_state and changed:
+    changed = reconcile_credits(state, usage, now)
+    # Always persist last_seen counters when asked, even if no credit status changed.
+    if args.write_state:
         write_state(state_path, state)
 
     items = build_items(state, usage, now)
-    unused_n = sum(1 for c in state["credits"] if effective_status(c, now) == "unused")
+    unused_n = len(_unexpired_unused(state, now))
     payload = {
         "now": iso(now),
         "now_et": fmt_et(now),

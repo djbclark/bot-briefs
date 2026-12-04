@@ -5,6 +5,8 @@
 set -uo pipefail
 LIST="$HOME/.config/repo-sync/uv-tools.txt"
 MIN_AGE_DAYS=${TOOL_UPDATE_MIN_AGE_DAYS:-1}
+# Tools exempt from the age hold (owner, 2026-11-30: install new aiuse releases as soon as seen).
+NO_HOLD=" ${TOOL_UPDATE_NO_HOLD:-aiuse} "
 while read -r t; do
   [ -z "$t" ] || [[ "$t" == \#* ]] && continue
   if [[ "$t" == *==* ]]; then echo "TOOL ${t%%==*}: PINNED ${t#*==}"; continue; fi
@@ -13,7 +15,7 @@ while read -r t; do
   latest=$(curl -sf "https://pypi.org/pypi/$t/json" | jq -r '.info.version') || { echo "TOOL $t: PYPI_FAILED"; continue; }
   if [ "$inst" = "$latest" ]; then echo "TOOL $t: UP_TO_DATE $inst"; continue; fi
   up=$(curl -sf "https://pypi.org/pypi/$t/$latest/json" | jq -r '[.urls[].upload_time_iso_8601] | min // empty' 2>/dev/null)
-  if [ -n "$up" ] && up_s=$(date -d "$up" +%s 2>/dev/null); then
+  if [[ "$NO_HOLD" != *" $t "* ]] && [ -n "$up" ] && up_s=$(date -d "$up" +%s 2>/dev/null); then
     age=$(( ($(date +%s) - up_s) / 86400 ))
     if [ "$age" -lt "$MIN_AGE_DAYS" ]; then echo "TOOL $t: HELD $inst -> $latest (released ${age}d ago, waiting ${MIN_AGE_DAYS}d)"; continue; fi
   fi

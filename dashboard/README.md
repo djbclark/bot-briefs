@@ -55,7 +55,7 @@ When an item produces an `h:` hash not present in the database, `store.upsert_re
 
 ### Stale Marking
 
-Items that remain `open` but are omitted from a bot's latest report are not closed; they are marked with `meta.stale = true` and rendered with a "not in latest report" badge.
+Items that remain `open` but are omitted from a bot's latest report are not closed by default; they are marked with `meta.stale = true` and rendered with a "not in latest report" badge. Passing `brief publish --resolve-omitted` (opt-in, default off) instead sets those omitted open unsnoozed items to `resolved`. Republishing an older date, or a latest-date report with no items, does not resolve anything. A later brief that mentions the same key without a resolved flag reopens the item.
 
 ---
 
@@ -111,10 +111,22 @@ brief publish --bot radar --date 2026-10-23 --title "Radar Structured" --items-j
 
 # Publish from stdin
 echo -e "1. [SIPB/hyades#3](https://forgejo.mit.edu/SIPB/hyades/issues/3): rebase upstream" | brief publish --bot radar
+
+# Opt-in: also resolve this bot's open items omitted from the latest report (default off)
+brief publish --bot radar --date 2026-12-02 --title "Radar daily" --md report.md --items-json rows.json --resolve-omitted
 ```
 Outputs JSON:
 ```json
 {"report_id": 1, "status": "created", "items": 1, "url": "http://127.0.0.1:8642/r/1"}
+```
+With `--resolve-omitted` the JSON also includes `resolved_omitted` (a count).
+
+### Dismiss items
+Dismiss open items by stable `item_key` (same local effect as the dashboard Dismiss button; the action is recorded and acked as applied):
+
+```bash
+brief dismiss --bot radar --note "carry-forward audit 2026-12-02, approved by owner" KEY [KEY ...]
+brief dismiss --bot radar --keys-file keys.txt --note "reason"
 ```
 
 ### Inspect Items

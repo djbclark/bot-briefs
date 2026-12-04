@@ -2,20 +2,31 @@
 # box-restic-backup.sh — incremental, deduplicated, encrypted restic backup of the box to Google Drive
 # (rclone remote "gdrive:", folder "Grok Bot restic"). Runs ALONGSIDE box-backup.sh; covers the same data
 # (plain + secret sets, same excludes, SQLite online-backup snapshots). Secrets are fine here: restic encrypts all.
-# Password: $BOX_BACKUP_PASSPHRASE (fed via RESTIC_PASSWORD_COMMAND, never on a command line).
-# Recommended: a DEDICATED passphrase file readable only by the backup job's user (chmod 600), e.g.
-#   RESTIC_PASSWORD_FILE=~/.config/box-backup/restic.pass   instead of an env var every agent can read.
+# Password: $HOME/.config/box-backup/passphrase (chmod 600, dir 0700) via RESTIC_PASSWORD_FILE.
+# Falls back to $BOX_BACKUP_PASSPHRASE (RESTIC_PASSWORD_COMMAND='printenv BOX_BACKUP_PASSPHRASE')
+# if the file is missing. Never put the passphrase on a command line.
 # Use a different passphrase from the gpg archive one.
 # Override repo with RESTIC_REPOSITORY. Prints JSON summary on stdout; logs on stderr.
 set -euo pipefail
 umask 077
 export PATH=$HOME/.local/bin:$PATH
+# Injected env tokens (bot secret card) override rclone.conf and expire; 2026-11-30 they caused unauthorized_client. Use rclone.conf only.
+unset RCLONE_DRIVE_TOKEN RCLONE_GDRIVE_TOKEN RCLONE_CONFIG_GDRIVE_TOKEN || true
 H=/home/box
 log() { printf '[box-restic %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-[[ -n ${BOX_BACKUP_PASSPHRASE:-}${RESTIC_PASSWORD_FILE:-} ]] || { log "BOX_BACKUP_PASSPHRASE / RESTIC_PASSWORD_FILE not set"; exit 2; }
+DEFAULT_PASS_FILE=${BOX_BACKUP_PASSPHRASE_FILE:-$H/.config/box-backup/passphrase}
+if [[ -z ${RESTIC_PASSWORD_FILE:-} && -r $DEFAULT_PASS_FILE ]]; then
+  export RESTIC_PASSWORD_FILE=$DEFAULT_PASS_FILE
+fi
+if [[ -n ${RESTIC_PASSWORD_FILE:-} ]]; then
+  unset RESTIC_PASSWORD_COMMAND || true
+elif [[ -n ${BOX_BACKUP_PASSPHRASE:-} ]]; then
+  export RESTIC_PASSWORD_COMMAND='printenv BOX_BACKUP_PASSPHRASE'
+else
+  log "RESTIC_PASSWORD_FILE / BOX_BACKUP_PASSPHRASE not set"
+  exit 2
+fi
 export RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-"rclone:gdrive:Grok Bot restic"}
-export RESTIC_PASSWORD_COMMAND='printenv BOX_BACKUP_PASSPHRASE'
-if [[ -n ${RESTIC_PASSWORD_FILE:-} ]]; then unset RESTIC_PASSWORD_COMMAND; fi
 LOCKDIR=${XDG_RUNTIME_DIR:-$HOME/.cache}/box-restic; mkdir -p "$LOCKDIR"; chmod 700 "$LOCKDIR"   # private dir, not world-writable /tmp
 exec 9>"$LOCKDIR/box-restic.lock"; flock -n 9 || { log "another run active"; exit 1; }
 
@@ -68,6 +79,7 @@ $H/.beeper/profiles/**/*.db-shm
 $H/.config/google-chrome/Crash Reports
 $H/.local/share/tailscale/dns-cache
 node_modules
+target
 .venv
 venv
 __pycache__

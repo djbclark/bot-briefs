@@ -87,6 +87,18 @@ Icon actions (done, dismiss, snooze, priority, reopen): `pending` -> `seen` -> `
 - `--date` defaults to today (ET). Use `--kind weekly` for weekly reviews. `--sheet-url <url>` links the reply sheet.
   Republishing the same bot, date and kind updates that report in place, so re-running is safe.
 - It prints JSON such as `{"report_id": 41, "status": "created", "items": 12, "url": "..."}`.
+- **Closing items the new brief no longer mentions (opt-in, default off):** add `--resolve-omitted` to that publish
+  call only. Open, unsnoozed items that are not in this bot's latest report date are set to `resolved`. They reopen
+  automatically if a later brief mentions the same key without a resolved flag. The flag is a no-op if the publish is
+  not for the latest report date, or if that date's reports have no items (so an empty publish cannot wipe the board).
+  Other bots that do not pass the flag are unchanged. The JSON then includes `resolved_omitted` (the count).
+  FYI or overnight-only lines can also be closed the same day by putting `(resolved)` in the item title or details
+  (or `"status": "resolved"` plus a `resolved` flag path via those words).
+- To dismiss specific open keys (same effect as the dashboard Dismiss button, then acked as applied):
+
+      brief dismiss --bot <name> --note "reason" KEY [KEY ...]
+      brief dismiss --bot <name> --keys-file keys.txt --note "reason"
+
 
 **3. Dashboard actions and the reply sheet run in parallel.** Treat a dashboard action exactly like a reply-sheet
 reply. Keep making reply sheets as you do now.
